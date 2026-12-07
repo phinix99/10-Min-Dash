@@ -1,0 +1,6 @@
+{
+  "name": "ZIP10 — 10-Min Delivery Playable Ad",
+  "description": "Single-file HTML5 interactive playable brand ad for ZIP10 quick-commerce delivery. Beat the 10-min clock, catch essentials, dodge traffic cones, and unlock 20% OFF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
