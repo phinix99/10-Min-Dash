@@ -1375,7 +1375,13 @@
         // =========================================================================
         const stageEl = document.getElementById('stage');
         const canvas = document.getElementById('gameCanvas');
-        const ctx = canvas.getContext('2d', { alpha: false });
+        const mainCtx =
+          canvas.getContext('2d', { alpha: false, desynchronized: true }) ||
+          canvas.getContext('2d', { alpha: false });
+        let ctx = mainCtx;
+        const POPUP_FONT_FAMILY =
+          getComputedStyle(document.documentElement).getPropertyValue('--font-sans').trim() ||
+          '-apple-system, BlinkMacSystemFont, sans-serif';
 
         const timerFillEl = document.getElementById('timerFill');
         const clockValEl = document.getElementById('clockVal');
@@ -1610,12 +1616,24 @@
           right: false,
         };
 
+        const renderCache = {
+          key: '',
+          itemRadius: 21,
+          backdrop: null,
+          laneGlowLime: null,
+          laneGlowRed: null,
+          laneGlowW: 160,
+          redFlash: null,
+          items: {},
+          crates: {},
+        };
+
         function resizeStage() {
           const rect = stageEl.getBoundingClientRect();
           const prevW = stageW || rect.width;
           stageW = Math.max(280, Math.round(rect.width));
           stageH = Math.max(460, Math.round(rect.height));
-          dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+          dpr = Math.min(window.devicePixelRatio || 1, 2);
 
           canvas.width = Math.round(stageW * dpr);
           canvas.height = Math.round(stageH * dpr);
@@ -1633,6 +1651,8 @@
           if (state.ambientItems.length === 0) {
             seedAmbientItems();
           }
+
+          rebuildRenderCaches();
         }
 
         function clampCrateX(x) {
@@ -1748,16 +1768,35 @@
           }
         }
 
-        function updateTimerHud() {
+        let lastHudClockText = '';
+        let lastHudWarn = false;
+        let lastHudUrgent = false;
+        let lastTimerScale = '';
+
+        function updateTimerHud(force) {
           const denom = Math.max(GAME_DURATION, state.totalDuration);
           const frac = Math.max(0, Math.min(1, state.remaining / denom));
-          timerFillEl.style.transform = 'scaleX(' + frac.toFixed(4) + ')';
+          const scaleStr = frac.toFixed(3);
+          if (force || scaleStr !== lastTimerScale) {
+            lastTimerScale = scaleStr;
+            timerFillEl.style.transform = 'scaleX(' + scaleStr + ')';
+          }
           const urgent = state.remaining <= 3.05;
           const warn = !urgent && state.remaining <= 7.0;
-          timerFillEl.classList.toggle('is-warn', warn);
-          timerFillEl.classList.toggle('is-urgent', urgent);
-          clockValEl.classList.toggle('is-urgent', urgent);
-          clockValEl.textContent = Math.max(0, state.remaining).toFixed(1) + 's';
+          if (force || warn !== lastHudWarn) {
+            lastHudWarn = warn;
+            timerFillEl.classList.toggle('is-warn', warn);
+          }
+          if (force || urgent !== lastHudUrgent) {
+            lastHudUrgent = urgent;
+            timerFillEl.classList.toggle('is-urgent', urgent);
+            clockValEl.classList.toggle('is-urgent', urgent);
+          }
+          const clockText = Math.max(0, state.remaining).toFixed(1) + 's';
+          if (force || clockText !== lastHudClockText) {
+            lastHudClockText = clockText;
+            clockValEl.textContent = clockText;
+          }
         }
 
         function pulseClockBoost() {
@@ -1836,7 +1875,7 @@
           dragHintEl.classList.remove('is-hidden');
 
           updateHudValues(false);
-          updateTimerHud();
+          updateTimerHud(true);
 
           // Reset copy button label for next end card
           copyBtnEl.classList.remove('is-copied');
@@ -1846,6 +1885,7 @@
         function finishGame() {
           state.phase = 'gameover';
           document.body.dataset.state = 'gameover';
+          updateTimerHud(true);
           input.dragging = false;
           input.pointerId = null;
           input.left = false;
@@ -1906,33 +1946,225 @@
           c.closePath();
         }
 
-        function drawBackdrop() {
-          // Deep obsidian canvas
-          ctx.fillStyle = '#0B0D12';
-          ctx.fillRect(0, 0, stageW, stageH);
+        function makeOffscreen(w, h) {
+          const c = document.createElement('canvas');
+          c.width = Math.max(1, Math.ceil(w * dpr));
+          c.height = Math.max(1, Math.ceil(h * dpr));
+          const g = c.getContext('2d');
+          g.scale(dpr, dpr);
+          return { canvas: c, ctx: g };
+        }
 
-          // Subtle top-to-bottom atmospheric luminance gradient
-          const bgGrad = ctx.createLinearGradient(0, 0, 0, stageH);
+        function bakeCrateVariant(w, h, mode) {
+          const pad = 34;
+          const cw = w + pad * 2;
+          const ch = h + pad * 2;
+          const cx = cw * 0.5;
+          const cy = ch * 0.5;
+          const { canvas: off, ctx: g } = makeOffscreen(cw, ch);
+
+          const prevCtx = ctx;
+          ctx = g;
+          try {
+            ctx.save();
+            ctx.translate(cx, cy);
+            const hw = w * 0.5;
+            const hh = h * 0.5;
+            const isHit = mode === 'hit';
+            const isHot = mode === 'hot';
+
+            // Contact shadow under crate
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+            ctx.beginPath();
+            ctx.ellipse(0, hh + 9, hw * 0.88, 7, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Soft baked outer aura (zero runtime shadowBlur cost!)
+            ctx.shadowColor = isHit
+              ? 'rgba(255, 59, 78, 0.65)'
+              : isHot
+                ? 'rgba(200, 255, 0, 0.58)'
+                : 'rgba(200, 255, 0, 0.32)';
+            ctx.shadowBlur = isHit ? 20 : isHot ? 18 : 12;
+
+            // Recessed inner dark rim (open crate top)
+            roundRectPath(ctx, -hw + 5, -hh - 5, w - 10, 12, 5);
+            ctx.fillStyle = '#07090E';
+            ctx.fill();
+
+            // Main delivery crate tapered body
+            ctx.beginPath();
+            ctx.moveTo(-hw, -hh + 2);
+            ctx.lineTo(hw, -hh + 2);
+            ctx.lineTo(hw - 7, hh);
+            ctx.quadraticCurveTo(hw - 8, hh + 3, hw - 13, hh + 3);
+            ctx.lineTo(-hw + 13, hh + 3);
+            ctx.quadraticCurveTo(-hw + 8, hh + 3, -hw + 7, hh);
+            ctx.closePath();
+
+            const bodyGrad = ctx.createLinearGradient(0, -hh, 0, hh + 4);
+            bodyGrad.addColorStop(0, '#222A3B');
+            bodyGrad.addColorStop(1, '#121722');
+            ctx.fillStyle = bodyGrad;
+            ctx.fill();
+            ctx.lineWidth = 1.6;
+            ctx.strokeStyle = isHit
+              ? '#FF3B4E'
+              : isHot
+                ? 'rgba(200, 255, 0, 0.72)'
+                : 'rgba(255, 255, 255, 0.2)';
+            ctx.stroke();
+
+            // Reinforced electric lime top lip
+            ctx.shadowBlur = 0;
+            roundRectPath(ctx, -hw - 3, -hh - 2, w + 6, 10, 5);
+            ctx.fillStyle = isHit ? '#FF3B4E' : '#C8FF00';
+            ctx.fill();
+
+            // Subtle top specular highlight on lime lip
+            roundRectPath(ctx, -hw + 6, -hh, w - 12, 2.5, 2);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+            ctx.fill();
+
+            // Side handle cutouts
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+            roundRectPath(ctx, -hw + 10, -hh + 15, 11, 4, 2);
+            ctx.fill();
+            roundRectPath(ctx, hw - 21, -hh + 15, 11, 4, 2);
+            ctx.fill();
+
+            // Center ZIP10 lightning emblem
+            ctx.fillStyle = isHit ? '#FF3B4E' : '#C8FF00';
+            ctx.beginPath();
+            ctx.moveTo(2.5, -hh + 14);
+            ctx.lineTo(-7, -hh + 26.5);
+            ctx.lineTo(-1, -hh + 26.5);
+            ctx.lineTo(-3.5, -hh + 37);
+            ctx.lineTo(7, -hh + 23.5);
+            ctx.lineTo(1, -hh + 23.5);
+            ctx.closePath();
+            ctx.fill();
+
+            // Bottom metallic bumper rail
+            roundRectPath(ctx, -hw + 16, hh - 2, w - 32, 3, 1.5);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
+            ctx.fill();
+            ctx.restore();
+          } finally {
+            ctx = prevCtx;
+          }
+          return { canvas: off, w: cw, h: ch, cx, cy };
+        }
+
+        function rebuildRenderCaches() {
+          const itemR = Math.round(Math.max(19, Math.min(24, stageW * 0.053)));
+          const key = stageW + 'x' + stageH + '@' + dpr + ':' + state.crate.w + ':' + itemR;
+          if (renderCache.key === key) return;
+          renderCache.key = key;
+          renderCache.itemRadius = itemR;
+
+          // 1. Static obsidian backdrop + vertical rails + crate horizon line
+          const bg = makeOffscreen(stageW, stageH);
+          const bgCtx = bg.ctx;
+          bgCtx.fillStyle = '#0B0D12';
+          bgCtx.fillRect(0, 0, stageW, stageH);
+
+          const bgGrad = bgCtx.createLinearGradient(0, 0, 0, stageH);
           bgGrad.addColorStop(0, '#10141F');
           bgGrad.addColorStop(0.55, '#0B0D12');
           bgGrad.addColorStop(1, '#0D1119');
-          ctx.fillStyle = bgGrad;
-          ctx.fillRect(0, 0, stageW, stageH);
+          bgCtx.fillStyle = bgGrad;
+          bgCtx.fillRect(0, 0, stageW, stageH);
 
-          // Subtle vertical express-delivery lane rails
           const laneCount = 4;
-          ctx.save();
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.036)';
-          ctx.lineWidth = 1;
+          bgCtx.strokeStyle = 'rgba(255, 255, 255, 0.036)';
+          bgCtx.lineWidth = 1;
+          bgCtx.beginPath();
           for (let i = 1; i < laneCount; i++) {
             const lx = Math.round((stageW / laneCount) * i) + 0.5;
-            ctx.beginPath();
-            ctx.moveTo(lx, 0);
-            ctx.lineTo(lx, stageH);
-            ctx.stroke();
+            bgCtx.moveTo(lx, 0);
+            bgCtx.lineTo(lx, stageH);
+          }
+          bgCtx.stroke();
+
+          const laneY = state.crate.y + state.crate.h * 0.5 + 8;
+          bgCtx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+          bgCtx.beginPath();
+          bgCtx.moveTo(16, laneY);
+          bgCtx.lineTo(stageW - 16, laneY);
+          bgCtx.stroke();
+          renderCache.backdrop = bg.canvas;
+
+          // 2. Lane under-glow sprites (lime & red)
+          const glowW = Math.round(stageW * 0.84);
+          const glowH = 56;
+          renderCache.laneGlowW = glowW;
+          const makeLaneGlow = (rgba) => {
+            const o = makeOffscreen(glowW, glowH);
+            const g = o.ctx.createRadialGradient(glowW * 0.5, glowH * 0.5, 6, glowW * 0.5, glowH * 0.5, glowW * 0.5);
+            g.addColorStop(0, rgba);
+            g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            o.ctx.fillStyle = g;
+            o.ctx.fillRect(0, 0, glowW, glowH);
+            return o.canvas;
+          };
+          renderCache.laneGlowLime = makeLaneGlow('rgba(200, 255, 0, 0.14)');
+          renderCache.laneGlowRed = makeLaneGlow('rgba(255, 59, 78, 0.24)');
+
+          // 3. Red hazard vignette overlay
+          const rf = makeOffscreen(stageW, stageH);
+          const rfCtx = rf.ctx;
+          const rfGrad = rfCtx.createRadialGradient(
+            stageW * 0.5,
+            stageH * 0.5,
+            stageW * 0.24,
+            stageW * 0.5,
+            stageH * 0.5,
+            Math.max(stageW, stageH) * 0.66
+          );
+          rfGrad.addColorStop(0, 'rgba(255, 59, 78, 0)');
+          rfGrad.addColorStop(1, 'rgba(255, 59, 78, 0.55)');
+          rfCtx.fillStyle = rfGrad;
+          rfCtx.fillRect(0, 0, stageW, stageH);
+          rfCtx.strokeStyle = 'rgba(255, 59, 78, 0.85)';
+          rfCtx.lineWidth = 6;
+          rfCtx.strokeRect(3, 3, stageW - 6, stageH - 6);
+          renderCache.redFlash = rf.canvas;
+
+          // 4. HiDPI pre-rendered vector item sprites (all 6 icons baked with soft glows)
+          const spriteSize = Math.ceil(itemR * 4.2);
+          const allTypes = ['coffee', 'snacks', 'produce', 'charger', 'timeboost', 'hazard'];
+          const prevCtx = ctx;
+          try {
+            for (let i = 0; i < allTypes.length; i++) {
+              const type = allTypes[i];
+              const off = makeOffscreen(spriteSize, spriteSize);
+              ctx = off.ctx;
+              ctx.translate(spriteSize * 0.5, spriteSize * 0.5);
+              drawItemByType(type, itemR, 0);
+              renderCache.items[type] = { canvas: off.canvas, size: spriteSize };
+            }
+          } finally {
+            ctx = prevCtx;
           }
 
-          // Animated scrolling speed dashes on lane centers
+          // 5. HiDPI pre-rendered crate variants
+          renderCache.crates.normal = bakeCrateVariant(state.crate.w, state.crate.h, 'normal');
+          renderCache.crates.hot = bakeCrateVariant(state.crate.w, state.crate.h, 'hot');
+          renderCache.crates.hit = bakeCrateVariant(state.crate.w, state.crate.h, 'hit');
+        }
+
+        function drawBackdrop() {
+          // Single hardware-accelerated blit for static gradient + rails + horizon
+          if (renderCache.backdrop) {
+            ctx.drawImage(renderCache.backdrop, 0, 0, stageW, stageH);
+          } else {
+            ctx.fillStyle = '#0B0D12';
+            ctx.fillRect(0, 0, stageW, stageH);
+          }
+
+          // Batched scrolling speed dashes (1 stroke call instead of 40!)
+          const laneCount = 4;
           const dashSpacing = 76;
           const offset = state.laneScroll % dashSpacing;
           ctx.strokeStyle =
@@ -1941,42 +2173,22 @@
               : 'rgba(255, 255, 255, 0.035)';
           ctx.lineWidth = 1.5;
           ctx.lineCap = 'round';
+          ctx.beginPath();
           for (let i = 0; i < laneCount; i++) {
             const cx = (stageW / laneCount) * (i + 0.5);
             for (let y = offset - dashSpacing; y < stageH + dashSpacing; y += dashSpacing) {
-              ctx.beginPath();
               ctx.moveTo(cx, y);
               ctx.lineTo(cx, y + 18);
-              ctx.stroke();
             }
           }
-
-          // Subtle delivery lane horizon line under crate
-          const laneY = state.crate.y + state.crate.h * 0.5 + 8;
-          const laneGlow = ctx.createRadialGradient(
-            state.crate.x,
-            laneY,
-            8,
-            state.crate.x,
-            laneY,
-            stageW * 0.42
-          );
-          if (state.crate.hitFlash > 0) {
-            laneGlow.addColorStop(0, 'rgba(255, 59, 78, 0.24)');
-          } else {
-            laneGlow.addColorStop(0, 'rgba(200, 255, 0, 0.14)');
-          }
-          laneGlow.addColorStop(1, 'rgba(200, 255, 0, 0)');
-          ctx.fillStyle = laneGlow;
-          ctx.fillRect(0, laneY - 26, stageW, 56);
-
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(16, laneY);
-          ctx.lineTo(stageW - 16, laneY);
           ctx.stroke();
-          ctx.restore();
+
+          // Cached under-crate radial horizon glow (zero per-frame gradient allocation)
+          const laneY = state.crate.y + state.crate.h * 0.5 + 8;
+          const glowImg = state.crate.hitFlash > 0 ? renderCache.laneGlowRed : renderCache.laneGlowLime;
+          if (glowImg) {
+            ctx.drawImage(glowImg, state.crate.x - renderCache.laneGlowW * 0.5, laneY - 28, renderCache.laneGlowW, 56);
+          }
         }
 
         function drawIcedCoffee(r) {
@@ -2365,107 +2577,30 @@
 
         function drawDeliveryCrate() {
           const c = state.crate;
+          const variant =
+            c.hitFlash > 0 ? 'hit' : state.combo >= 2 || c.catchGlow > 0.08 ? 'hot' : 'normal';
+          const spr = renderCache.crates[variant];
+          if (!spr) return;
           ctx.save();
           ctx.translate(c.x, c.y);
           ctx.rotate(c.tilt);
           ctx.scale(c.scaleX, c.scaleY);
-
-          const w = c.w;
-          const h = c.h;
-          const hw = w * 0.5;
-          const hh = h * 0.5;
-
-          // Contact shadow under crate
-          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-          ctx.beginPath();
-          ctx.ellipse(0, hh + 9, hw * 0.88, 7, 0, 0, Math.PI * 2);
-          ctx.fill();
-
-          // Outer glow aura (brighter at high combo, red on hazard hit)
-          const isHit = c.hitFlash > 0;
-          const auraColor = isHit
-            ? 'rgba(255, 59, 78, 0.65)'
-            : state.combo >= 3
-              ? 'rgba(200, 255, 0, 0.58)'
-              : 'rgba(200, 255, 0, 0.32)';
-          ctx.shadowColor = auraColor;
-          ctx.shadowBlur = isHit ? 22 : 12 + c.catchGlow * 14 + (state.combo - 1) * 4;
-
-          // Recessed inner dark rim (open crate top)
-          roundRectPath(ctx, -hw + 5, -hh - 5, w - 10, 12, 5);
-          ctx.fillStyle = '#07090E';
-          ctx.fill();
-
-          // Main delivery crate tapered body
-          ctx.beginPath();
-          ctx.moveTo(-hw, -hh + 2);
-          ctx.lineTo(hw, -hh + 2);
-          ctx.lineTo(hw - 7, hh);
-          ctx.quadraticCurveTo(hw - 8, hh + 3, hw - 13, hh + 3);
-          ctx.lineTo(-hw + 13, hh + 3);
-          ctx.quadraticCurveTo(-hw + 8, hh + 3, -hw + 7, hh);
-          ctx.closePath();
-
-          const bodyGrad = ctx.createLinearGradient(0, -hh, 0, hh + 4);
-          bodyGrad.addColorStop(0, '#222A3B');
-          bodyGrad.addColorStop(1, '#121722');
-          ctx.fillStyle = bodyGrad;
-          ctx.fill();
-          ctx.lineWidth = 1.6;
-          ctx.strokeStyle = isHit
-            ? '#FF3B4E'
-            : state.combo >= 2
-              ? 'rgba(200, 255, 0, 0.72)'
-              : 'rgba(255, 255, 255, 0.2)';
-          ctx.stroke();
-
-          // Reinforced electric lime top lip
-          ctx.shadowBlur = 0;
-          roundRectPath(ctx, -hw - 3, -hh - 2, w + 6, 10, 5);
-          ctx.fillStyle = isHit ? '#FF3B4E' : '#C8FF00';
-          ctx.fill();
-
-          // Subtle top specular highlight on lime lip
-          roundRectPath(ctx, -hw + 6, -hh, w - 12, 2.5, 2);
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-          ctx.fill();
-
-          // Side handle cutouts
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
-          roundRectPath(ctx, -hw + 10, -hh + 15, 11, 4, 2);
-          ctx.fill();
-          roundRectPath(ctx, hw - 21, -hh + 15, 11, 4, 2);
-          ctx.fill();
-
-          // Center ZIP10 lightning emblem
-          ctx.fillStyle = isHit ? '#FF3B4E' : '#C8FF00';
-          ctx.beginPath();
-          ctx.moveTo(2.5, -hh + 14);
-          ctx.lineTo(-7, -hh + 26.5);
-          ctx.lineTo(-1, -hh + 26.5);
-          ctx.lineTo(-3.5, -hh + 37);
-          ctx.lineTo(7, -hh + 23.5);
-          ctx.lineTo(1, -hh + 23.5);
-          ctx.closePath();
-          ctx.fill();
-
-          // Bottom metallic bumper rail
-          roundRectPath(ctx, -hw + 16, hh - 2, w - 32, 3, 1.5);
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
-          ctx.fill();
-
+          ctx.drawImage(spr.canvas, -spr.cx, -spr.cy, spr.w, spr.h);
           ctx.restore();
         }
 
         function drawParticles() {
+          let prevAlpha = 1;
           for (let i = 0; i < MAX_PARTICLES; i++) {
             const p = particles[i];
             if (!p.active) continue;
             const t = p.life / p.maxLife;
             const alpha = Math.max(0, 1 - t);
+            if (alpha !== prevAlpha) {
+              ctx.globalAlpha = alpha;
+              prevAlpha = alpha;
+            }
 
-            ctx.save();
-            ctx.globalAlpha = alpha;
             if (p.kind === 'ring') {
               const radius = p.size + t * 38;
               ctx.strokeStyle = p.color;
@@ -2474,26 +2609,31 @@
               ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
               ctx.stroke();
             } else if (p.kind === 'confetti') {
+              ctx.save();
               ctx.translate(p.x, p.y);
               ctx.rotate(p.rot);
               ctx.fillStyle = p.color;
               ctx.fillRect(-p.size * 0.5, -p.size * 0.28, p.size, p.size * 0.56);
+              ctx.restore();
             } else {
+              const rad = Math.max(1, p.size * (1 - t * 0.5));
               ctx.fillStyle = p.color;
-              ctx.shadowColor = p.color;
-              ctx.shadowBlur = 8;
               ctx.beginPath();
-              ctx.arc(p.x, p.y, Math.max(1, p.size * (1 - t * 0.5)), 0, Math.PI * 2);
+              ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
               ctx.fill();
             }
-            ctx.restore();
           }
+          if (prevAlpha !== 1) ctx.globalAlpha = 1;
         }
 
         function drawPopups() {
           ctx.save();
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
+          ctx.lineWidth = 4;
+          ctx.strokeStyle = 'rgba(11, 13, 18, 0.92)';
+          ctx.lineJoin = 'round';
+          let lastFontSize = -1;
           for (let i = 0; i < MAX_POPUPS; i++) {
             const p = popups[i];
             if (!p.active) continue;
@@ -2502,14 +2642,14 @@
             const popScale = t < 0.16 ? 0.65 + (t / 0.16) * 0.45 : 1.1 - Math.min(0.1, (t - 0.16) * 0.3);
             const alpha = t > 0.65 ? Math.max(0, 1 - (t - 0.65) / 0.35) : 1;
 
+            if (p.fontSize !== lastFontSize) {
+              lastFontSize = p.fontSize;
+              ctx.font = '900 ' + p.fontSize + 'px ' + POPUP_FONT_FAMILY;
+            }
             ctx.save();
             ctx.globalAlpha = alpha;
             ctx.translate(p.x, p.y - easeOut * 46);
             ctx.scale(popScale, popScale);
-            ctx.font = '900 ' + p.fontSize + 'px ' + getComputedStyle(document.documentElement).getPropertyValue('--font-sans');
-            ctx.lineWidth = 4;
-            ctx.strokeStyle = 'rgba(11, 13, 18, 0.92)';
-            ctx.lineJoin = 'round';
             ctx.strokeText(p.text, 0, 0);
             ctx.fillStyle = p.color;
             ctx.fillText(p.text, 0, 0);
@@ -2519,27 +2659,10 @@
         }
 
         function drawRedEdgeFlash() {
-          if (state.redFlash <= 0.01) return;
-          ctx.save();
-          const a = state.redFlash * 0.55;
-          const grad = ctx.createRadialGradient(
-            stageW * 0.5,
-            stageH * 0.5,
-            stageW * 0.24,
-            stageW * 0.5,
-            stageH * 0.5,
-            Math.max(stageW, stageH) * 0.66
-          );
-          grad.addColorStop(0, 'rgba(255, 59, 78, 0)');
-          grad.addColorStop(1, 'rgba(255, 59, 78, ' + a.toFixed(3) + ')');
-          ctx.fillStyle = grad;
-          ctx.fillRect(0, 0, stageW, stageH);
-
-          // Sharp inner crimson border pulse
-          ctx.strokeStyle = 'rgba(255, 59, 78, ' + (state.redFlash * 0.85).toFixed(3) + ')';
-          ctx.lineWidth = 6;
-          ctx.strokeRect(3, 3, stageW - 6, stageH - 6);
-          ctx.restore();
+          if (state.redFlash <= 0.01 || !renderCache.redFlash) return;
+          ctx.globalAlpha = state.redFlash;
+          ctx.drawImage(renderCache.redFlash, 0, 0, stageW, stageH);
+          ctx.globalAlpha = 1;
         }
 
         // =========================================================================
@@ -2604,7 +2727,6 @@
           // Active extended playable loop (24s base + up to 4 x +3s Express Boosts = 36s max)
           state.elapsed += dt;
           state.remaining = Math.max(0, state.remaining - dt);
-          updateTimerHud();
 
           // Final 3-second countdown audio ticks
           const secCeil = Math.ceil(state.remaining);
@@ -2684,7 +2806,7 @@
                 sound.playHazard();
                 emitHazardBurst(item.x, c.y - c.h * 0.25);
                 spawnPopup(
-                  Math.max(72, Math.min(stageW - 72, c.x)),
+                  Math.max(96, Math.min(stageW - 96, c.x)),
                   c.y - c.h * 0.75,
                   hadCombo
                     ? 'COMBO RESET! -' + HAZARD_SCORE_PENALTY
@@ -2802,26 +2924,33 @@
           if (state.phase === 'title') {
             ctx.save();
             ctx.globalAlpha = 0.36;
+            const ambScale = 19 / Math.max(1, renderCache.itemRadius);
             for (let i = 0; i < state.ambientItems.length; i++) {
               const a = state.ambientItems[i];
+              const spr = renderCache.items[a.type];
+              if (!spr) continue;
               const x = a.xRatio * stageW;
               const y = a.yRatio * stageH + Math.sin(state.ambientTime * 1.6 + a.phase) * 10;
+              const drawSize = spr.size * ambScale;
               ctx.save();
               ctx.translate(x, y);
               ctx.rotate(Math.sin(state.ambientTime * 1.1 + a.phase) * 0.14);
-              drawItemByType(a.type, 19, state.ambientTime);
+              ctx.drawImage(spr.canvas, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
               ctx.restore();
             }
             ctx.restore();
           }
 
-          // Active falling items
+          // Active falling items (single hardware-accelerated drawImage blit per item)
           for (let i = 0; i < state.items.length; i++) {
             const item = state.items[i];
+            const spr = renderCache.items[item.type];
+            if (!spr) continue;
+            const drawSize = spr.size * (item.radius / Math.max(1, renderCache.itemRadius));
             ctx.save();
             ctx.translate(item.x, item.y);
             ctx.rotate(item.isHazard ? Math.sin(state.ambientTime * 10 + item.wobblePhase) * 0.08 : item.rot);
-            drawItemByType(item.type, item.radius, state.ambientTime + item.wobblePhase);
+            ctx.drawImage(spr.canvas, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
             ctx.restore();
           }
 
@@ -2835,20 +2964,27 @@
 
         let lastTime = performance.now();
         function frame(now) {
+          if (document.hidden) {
+            lastTime = now;
+            requestAnimationFrame(frame);
+            return;
+          }
           const rawDt = Math.max(0, (now - lastTime) / 1000);
           lastTime = now;
 
-          // Substep up to 0.2s so 12s countdown stays real-time accurate even on low-fps webviews
-          // while keeping every individual physics step <= 0.04s to prevent collision tunneling.
-          let remainingDt = Math.min(rawDt, 0.2);
+          // Substep up to 0.12s so countdown stays real-time accurate without frame-spike tunneling
+          let remainingDt = Math.min(rawDt, 0.12);
           if (remainingDt === 0) {
             update(0);
           } else {
             while (remainingDt > 0.0001) {
-              const step = Math.min(remainingDt, 0.04);
+              const step = Math.min(remainingDt, 0.033);
               update(step);
               remainingDt -= step;
             }
+          }
+          if (state.phase === 'playing') {
+            updateTimerHud(false);
           }
           render();
           requestAnimationFrame(frame);
